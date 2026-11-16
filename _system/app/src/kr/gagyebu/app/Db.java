@@ -24,6 +24,8 @@ import java.util.UUID;
 public class Db extends SQLiteOpenHelper {
     private static Db inst;
     private static final long DUP_WINDOW = 60 * 60 * 1000L;     // 같은 금액 알림을 다른 앱이 1시간 안에 또 보내면 같은 결제로 본다 (v1.8, 10분 → 1시간)
+    private static final long ITEM_WINDOW = 10 * 60 * 1000L;    // 금액 없는 품목 알림을 붙일 내역을 찾는 범위 (v2.3)
+    private static final long ITEM_NEAR = 3 * 60 * 1000L;       // 이 안이면 가게 이름이 달라도 같은 결제로 본다
     private static final int LOG_KEEP = 150;
     static final String[] METHODS = {"카드", "현금", "계좌이체", "간편결제"};
     static final String[] CSV_HEAD = {"날짜", "시간", "구분", "분류", "금액", "결제수단", "내용", "사용자"};
@@ -402,7 +404,11 @@ public class Db extends SQLiteOpenHelper {
     /** 알림 하나를 받아 결제면 가계부에 적는다. 돌려주는 값은 처리 결과(기록·중복·건너뜀 까닭). */
     public synchronized String capture(String pkg, String label, String title, String text, long ts) {
         // v1.7: 앱을 가리지 않고 모든 알림을 본다. 금액·거래 문구가 없는 알림(대화·뉴스 등)은 기록에도 남기지 않는다
-        if (!Parser.acceptSource(label, title, text)) return "거래 알림 아님";
+        if (!Parser.acceptSource(label, title, text)) {
+            // v2.3: 금액은 없지만 품목을 알려 주는 구매 알림(네이버 '○○ 외 상품이 결제되었습니다')은 가까운 카드·은행 내역에 품목으로 붙인다
+            String item = Parser.itemOnly(label, title, text);
+            return item.isEmpty() ? "거래 알림 아님" : attachItem(pkg, label, title, text, item, ts);
+        }
         String hash = Integer.toHexString((pkg + "|" + title + "|" + text).hashCode());
         SQLiteDatabase d = getWritableDatabase();
         try (Cursor c = d.rawQuery("SELECT 1 FROM notilog WHERE hash=?", new String[]{hash})) {
@@ -452,12 +458,37 @@ public class Db extends SQLiteOpenHelper {
                 }
                 result = "중복(적지 않음, 먼저 적은 건에 합침): " + merged + " " + r.amount + "원";
             } else {
+                // v2.3: 조금 전에 온 품목 알림(금액 없음)이 기다리고 있으면 이 내역에 품목으로 붙인다
+                if (r.kind.equals("out")) {
+                    try {
+                        String ps = setting("pending_item", "");
+                        if (!ps.isEmpty()) {
+                            JSONObject p = new JSONObject(ps);
+                            long gap = Math.abs(ts - p.getLong("ts"));
+                            if (gap > ITEM_WINDOW) {
+                                put("pending_item", "");
+                            } else if (!raw.contains("[" + p.getString("label") + "] ")
+                                    && (gap <= ITEM_NEAR || Parser.relatedShop(r.merchant, p.getString("title")))) {
+                                r.merchant = Parser.mergeMerchant(r.merchant, p.getString("item"));
+                                raw = raw + "\n\n" + p.getString("raw");
+                                put("pending_item", "");
+                            }
+                        }
+                    } catch (JSONException ignored) {
+                    }
+                }
                 ContentValues v = new ContentValues();
                 v.put("date", fmt("yyyy-MM-dd", ts));
                 v.put("time", fmt("HH:mm", ts));
                 v.put("kind", r.kind);
-                v.put("category", r.kind.equals("out") ? categoryFor(r.merchant)
-                        : (r.merchant.contains("취소") ? "결제취소" : "기타수입"));
+                String cat0 = "기타수입";
+                if (r.kind.equals("out")) {
+                    cat0 = categoryFor(Parser.mainMerchant(r.merchant));
+                    if ("미분류".equals(cat0)) cat0 = categoryFor(r.merchant);
+                } else if (r.merchant.contains("취소")) {
+                    cat0 = "결제취소";
+                }
+                v.put("category", cat0);
                 v.put("amount", r.amount);
                 v.put("method", r.method);
                 v.put("memo", r.merchant);
@@ -472,6 +503,63 @@ public class Db extends SQLiteOpenHelper {
                 d.insert("entries", null, v);
                 result = "기록: " + r.merchant + " " + r.amount + "원";
             }
+        }
+        ContentValues lv = new ContentValues();
+        lv.put("ts", ts);
+        lv.put("label", label);
+        lv.put("title", title);
+        lv.put("text", text);
+        lv.put("result", result);
+        lv.put("hash", hash);
+        d.insert("notilog", null, lv);
+        d.execSQL("DELETE FROM notilog WHERE id <= (SELECT MAX(id) FROM notilog) - " + LOG_KEEP);
+        return result;
+    }
+
+    /**
+     * 금액 없는 품목 알림(v2.3)을 가까운 시각의 지출 내역에 붙인다. 금액은 카드·은행 알림 것을 그대로 두고 사용처만 합친다.
+     * 앞뒤 10분 안의 자동 기록 중 같은 결제로 보이는 것(사용처가 대행사 이름이거나 알림 제목과 비슷) 또는 3분 안의 것, 그중 가장 가까운 것.
+     * 아직 카드 알림이 안 왔으면 품목을 잠시 기억해 두었다가(pending_item) 다음 지출 내역이 적힐 때 붙인다.
+     */
+    private String attachItem(String pkg, String label, String title, String text, String item, long ts) {
+        String hash = Integer.toHexString((pkg + "|" + title + "|" + text).hashCode());
+        SQLiteDatabase d = getWritableDatabase();
+        try (Cursor c = d.rawQuery("SELECT 1 FROM notilog WHERE hash=?", new String[]{hash})) {
+            if (c.moveToFirst()) return "같은 알림";
+        }
+        String raw = "[" + label + "] " + title + "\n" + text;
+        String tag = "[" + label + "] ";
+        long id = 0;
+        String memo = "", cat = "";
+        try (Cursor c = d.rawQuery("SELECT id, memo, raw, category, created FROM entries WHERE deleted=0 AND auto=1 AND kind='out'"
+                        + " AND created BETWEEN ? AND ? ORDER BY ABS(created - ?)",
+                new String[]{String.valueOf(ts - ITEM_WINDOW), String.valueOf(ts + ITEM_WINDOW), String.valueOf(ts)})) {
+            while (c.moveToNext()) {
+                if (c.getString(2).contains(tag)) continue;     // 이미 이 앱의 알림이 붙은 내역(다른 주문)
+                if (Math.abs(c.getLong(4) - ts) > ITEM_NEAR && !Parser.relatedShop(c.getString(1), title)) continue;
+                id = c.getLong(0);
+                memo = c.getString(1);
+                cat = c.getString(3) == null ? "" : c.getString(3);
+                break;
+            }
+        }
+        String result;
+        if (id > 0) {
+            String merged = Parser.mergeMerchant(memo, item);
+            String c2 = categoryFor(Parser.mainMerchant(merged));
+            if ("미분류".equals(c2)) c2 = categoryFor(merged);
+            if (!"미분류".equals(c2) || cat.isEmpty()) cat = c2;
+            d.execSQL("UPDATE entries SET memo=?, category=?, raw=raw||?, updated=?, dirty=1 WHERE id=?",
+                    new Object[]{merged, cat, "\n\n" + raw, ts, id});
+            result = "중복(품목 합침): " + merged;
+        } else {
+            try {
+                JSONObject p = new JSONObject();
+                p.put("label", label).put("title", title).put("item", item).put("raw", raw).put("ts", ts);
+                put("pending_item", p.toString());
+            } catch (JSONException ignored) {
+            }
+            result = "품목 대기: " + item;
         }
         ContentValues lv = new ContentValues();
         lv.put("ts", ts);

@@ -85,6 +85,30 @@ public final class Parser {
         return isFinApp(label) || STRONG.matcher(all).find();
     }
 
+    // ───────────── 금액 없는 구매 알림 = 품목 (v2.3) ─────────────
+    private static final Pattern ITEM_DONE = Pattern.compile("결제\\s*가?\\s*(?:되었|됐|완료)|주문\\s*이?\\s*(?:되었|됐|완료)");
+    private static final Pattern ITEM_NEG = Pattern.compile("취소|확정|배송|발송|도착|리뷰|후기|문의|반품|교환");
+
+    /**
+     * 금액이 없는 구매 알림(네이버 '○○ 외 상품이 결제되었습니다' 등)에서 품목 이름만 뽑는다. 아니면 "".
+     * 금액은 카드·은행 알림이 따로 알려 주므로, 이 품목은 가까운 시각의 그 내역에 붙여 쓴다(Db.capture).
+     * 쇼핑·간편결제 앱(네이버·쿠팡 등)의 알림이고 '결제되었습니다·주문 완료' 꼴일 때만 본다.
+     */
+    public static String itemOnly(String label, String title, String text) {
+        String ti = nz(title), tx = nz(text), all = ti + "\n" + tx;
+        if (AMT.matcher(all).find()) return "";
+        if (!PG.matcher(nz(label)).find()) return "";
+        if (!ITEM_DONE.matcher(all).find()) return "";
+        if (NEG.matcher(all).find() || ITEM_NEG.matcher(all).find()) return "";
+        String item = merchant(tx);
+        return isGateway(item) ? "" : item;
+    }
+
+    /** 품목 알림(제목 = 가게 이름일 때가 많다)이 이 내역과 같은 결제로 보이는지: 내역 사용처가 결제 대행사 이름이거나 알림 제목과 비슷할 때 */
+    public static boolean relatedShop(String memo, String title) {
+        return PG.matcher(nz(memo)).find() || similarity(memo, title) > 0;
+    }
+
     public static Result parse(String label, String title, String text) {
         Result r = new Result();
         label = nz(label);

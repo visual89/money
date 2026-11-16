@@ -66,7 +66,7 @@ def main():
         sys.exit("빌드 도구가 없습니다:\n  " + "\n  ".join(missing))
 
     version = re.search(r'VERSION\s*=\s*"([^"]+)"', (APP / "src/kr/gagyebu/app/MainActivity.java").read_text(encoding="utf-8")).group(1)
-    code = str(int(float(version) * 100))                     # 1.0 → 100, 1.1 → 110 (새 판은 숫자가 커져야 덮어 설치된다)
+    code = str(round(float(version) * 100))                   # (v2.3: int는 2.3 → 229로 잘려 round로) 1.0 → 100, 1.1 → 110 (새 판은 숫자가 커져야 덮어 설치된다)
     if BUILD.exists():
         shutil.rmtree(BUILD)
     for d in ("gen", "classes", "dex"):
