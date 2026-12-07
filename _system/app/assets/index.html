@@ -52,6 +52,12 @@ header .ttl { flex:1; text-align:center; font-size:1.15rem; font-weight:700; }
 .row .bar { flex:1; }
 .row .v { width:7.4em; text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .row .p { width:3em; text-align:right; color:var(--muted); font-size:.75rem; }
+.row.go { margin:0 -8px 3px; padding:4px 8px; border-radius:8px; cursor:pointer; }
+.row.go:active { background:var(--sel); }
+.row .g { width:.8em; color:var(--muted); text-align:right; }
+.drill { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+.drill .t { flex:1; min-width:0; }
+.drill .t b { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 table { width:100%; border-collapse:collapse; font-size:.85rem; }
 th, td { padding:8px 6px; text-align:right; border-top:1px solid var(--line); font-variant-numeric:tabular-nums; white-space:nowrap; }
 th { background:var(--head); border-top:none; color:var(--muted); font-weight:600; }
@@ -170,7 +176,7 @@ function safe(fn) {
 }
 const todayStr = () => { const d = new Date(); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); };
 
-const S = { update: null, tab: "list", ym: todayStr().slice(0, 7), year: todayStr().slice(0, 4), meta: null, entries: [], q: "", form: null };
+const S = { update: null, tab: "list", ym: todayStr().slice(0, 7), year: todayStr().slice(0, 4), meta: null, entries: [], q: "", form: null, drill: null };
 
 // ───────── 그리기 ─────────
 function load() {
@@ -223,24 +229,46 @@ function viewList() {
   }
   return h;
 }
-function rowsHtml(pairs, total, cls) {
+// key를 주면 줄을 누를 수 있게 된다 (통계 탭: 누르면 그 항목의 세부 내역)
+function rowsHtml(pairs, total, cls, key) {
   const max = Math.max(1, ...pairs.map(p => p[1]));
-  return pairs.map(([n, v]) => `<div class="row"><span class="n">${esc(n)}</span><div class="bar"><i style="width:${Math.round(v / max * 100)}%"></i></div>
-    <span class="v ${cls || ""}">${won(v)}</span><span class="p">${total ? (v / total * 100).toFixed(1) : "0.0"}%</span></div>`).join("") || '<div class="muted small">내역이 없습니다.</div>';
+  return pairs.map(([n, v]) => `<div class="row${key ? " go" : ""}"${key ? ` data-gk="${key}" data-gv="${esc(n)}"` : ""}><span class="n">${esc(n)}</span><div class="bar"><i style="width:${Math.round(v / max * 100)}%"></i></div>
+    <span class="v ${cls || ""}">${won(v)}</span><span class="p">${total ? (v / total * 100).toFixed(1) : "0.0"}%</span>${key ? '<span class="g">›</span>' : ""}</div>`).join("") || '<div class="muted small">내역이 없습니다.</div>';
 }
+const grpName = (e, key) => e[key] || "(없음)";
 function groupBy(list, key) {
   const m = new Map();
-  for (const e of list) m.set(e[key] || "(없음)", (m.get(e[key] || "(없음)") || 0) + e.amount);
+  for (const e of list) m.set(grpName(e, key), (m.get(grpName(e, key)) || 0) + e.amount);
   return [...m].sort((a, b) => b[1] - a[1]);
+}
+const DRILL = { category: "분류", who: "사람", method: "결제수단", memo: "사용처" };
+// 통계 항목을 눌렀을 때: 이 달 지출 중 그 항목에 든 내역 (일자별). 내역을 누르면 고치기 창
+function viewDrill() {
+  const { key, name } = S.drill;
+  const list = S.entries.filter(e => e.kind === "out" && grpName(e, key) === name), s = sums(list), all = sums(S.entries).out;
+  let h = `<div class="drill"><button class="btn sm" data-act="drill-back">‹ 통계</button><div class="t"><span class="small muted">${DRILL[key]}별 지출</span><b>${esc(name)}</b></div></div>
+    <div class="stats" style="grid-template-columns:repeat(2,1fr)"><div class="stat"><span>지출 ${list.length}건</span><b class="out">${won(s.out)}</b></div>
+    <div class="stat"><span>이 달 지출 중</span><b>${all ? (s.out / all * 100).toFixed(1) : "0.0"}%</b></div></div>`;
+  if (!list.length) return h + '<div class="empty">이 달에는 해당 내역이 없습니다.</div>';
+  const days = new Map();
+  for (const e of list) (days.get(e.date) || days.set(e.date, []).get(e.date)).push(e);
+  for (const [d, l] of days) {
+    const dt = new Date(d + "T00:00:00");
+    h += `<div class="day"><span>${+d.slice(5, 7)}월 ${+d.slice(8)}일 (${WD[dt.getDay()]})</span><span>-${won(sums(l).out)}</span></div>
+      <div class="list">${l.map(e => itemHtml(e, false)).join("")}</div>`;
+  }
+  return h;
 }
 function viewStat() {
   const s = sums(S.entries), outs = S.entries.filter(e => e.kind === "out");
+  if (S.drill) return viewDrill();
   const top = groupBy(outs, "memo").slice(0, 10);
   return statsHtml(s)
-    + `<div class="card"><h3>분류별 지출</h3>${rowsHtml(groupBy(outs, "category"), s.out)}</div>`
-    + `<div class="card"><h3>사람별 지출</h3>${rowsHtml(groupBy(outs, "who"), s.out)}</div>`
-    + `<div class="card"><h3>결제수단별 지출</h3>${rowsHtml(groupBy(outs, "method"), s.out)}</div>`
-    + `<div class="card"><h3>많이 쓴 곳 (상위 10곳)</h3>${rowsHtml(top, s.out)}</div>`;
+    + `<div class="small muted" style="margin:-4px 4px 8px">항목을 누르면 세부 내역을 봅니다.</div>`
+    + `<div class="card"><h3>분류별 지출</h3>${rowsHtml(groupBy(outs, "category"), s.out, "", "category")}</div>`
+    + `<div class="card"><h3>사람별 지출</h3>${rowsHtml(groupBy(outs, "who"), s.out, "", "who")}</div>`
+    + `<div class="card"><h3>결제수단별 지출</h3>${rowsHtml(groupBy(outs, "method"), s.out, "", "method")}</div>`
+    + `<div class="card"><h3>많이 쓴 곳 (상위 10곳)</h3>${rowsHtml(top, s.out, "", "memo")}</div>`;
 }
 function viewYear() {
   const y = call("year", S.year), ms = y.months;
@@ -365,6 +393,7 @@ $("#tabs").onclick = safe(ev => {
   if (!b) return;
   S.tab = b.dataset.t;
   S.q = "";
+  S.drill = null;
   window.scrollTo(0, 0);
   load();
 });
@@ -385,8 +414,9 @@ $("#main").addEventListener("input", ev => {
   }
 });
 $("#main").addEventListener("click", safe(ev => {
-  const item = ev.target.closest(".item"), tr = ev.target.closest("tr[data-ym]"), b = ev.target.closest("button");
+  const item = ev.target.closest(".item"), tr = ev.target.closest("tr[data-ym]"), b = ev.target.closest("button"), g = ev.target.closest(".row[data-gk]");
   if (item) return openForm(S.entries.find(e => e.id === +item.dataset.id));
+  if (g) { S.drill = { key: g.dataset.gk, name: g.dataset.gv }; window.scrollTo(0, 0); return render(); }
   if (tr) { S.ym = tr.dataset.ym; S.tab = "list"; window.scrollTo(0, 0); return load(); }
   if (!b) return;
   if (b.dataset.catadd) {
@@ -398,6 +428,7 @@ $("#main").addEventListener("click", safe(ev => {
   }
   if (b.dataset.catdel) { call("category", b.dataset.catdel, b.dataset.name, "delete"); call("sync"); return load(); }
   const act = b.dataset.act;
+  if (act === "drill-back") { S.drill = null; window.scrollTo(0, 0); return render(); }
   if (act === "update") call("installUpdate");
   else if (act === "upd-check") { toast("새 버전을 확인하는 중…"); call("checkUpdate"); }
   else if (act === "noti") call("openNotiSettings");
@@ -468,7 +499,7 @@ $("#sheet").addEventListener("click", safe(ev => {
 }));
 
 // ───────── 안드로이드 쪽에서 부르는 함수 ─────────
-window.onNativeBack = () => { if (S.form) { closeForm(); return true; } if (S.q) { S.q = ""; load(); return true; } if (S.tab !== "list") { S.tab = "list"; load(); return true; } return false; };
+window.onNativeBack = () => { if (S.form) { closeForm(); return true; } if (S.q) { S.q = ""; load(); return true; } if (S.drill) { S.drill = null; render(); return true; } if (S.tab !== "list") { S.tab = "list"; load(); return true; } return false; };
 window.onNativeResume = safe(() => { if (!S.form) load(); });
 // 구글 시트와 맞추기가 끝났을 때: 입력 중이거나 설정 칸에 글을 쓰는 중이면 화면을 건드리지 않는다
 window.onNativeSync = safe(() => {
