@@ -40,7 +40,7 @@ public class Db extends SQLiteOpenHelper {
     }
 
     private Db(Context c) {
-        super(c, "ledger.db", null, 3);
+        super(c, "ledger.db", null, 4);
     }
 
     @Override
@@ -50,7 +50,9 @@ public class Db extends SQLiteOpenHelper {
                 + " method TEXT NOT NULL DEFAULT '', memo TEXT NOT NULL DEFAULT '', who TEXT NOT NULL DEFAULT '',"
                 + " source TEXT NOT NULL DEFAULT '', raw TEXT NOT NULL DEFAULT '', auto INTEGER NOT NULL DEFAULT 0,"
                 + " created INTEGER NOT NULL, updated INTEGER NOT NULL,"
-                + " uid TEXT NOT NULL DEFAULT '', dirty INTEGER NOT NULL DEFAULT 1, deleted INTEGER NOT NULL DEFAULT 0)");
+                + " uid TEXT NOT NULL DEFAULT '', dirty INTEGER NOT NULL DEFAULT 1, deleted INTEGER NOT NULL DEFAULT 0,"
+                + " rawdirty INTEGER NOT NULL DEFAULT 0)");
+        d.execSQL(ALIAS_SQL);
         d.execSQL("CREATE INDEX idx_entries_date ON entries(date)");
         d.execSQL("CREATE INDEX idx_entries_uid ON entries(uid)");
         d.execSQL("CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL,"
@@ -83,6 +85,92 @@ public class Db extends SQLiteOpenHelper {
             }
             for (Object[] f : fix) d.execSQL("UPDATE entries SET method=?, updated=?, dirty=1 WHERE id=?", f);
         }
+        if (from < 4) {     // v2.5: 받은 알림 공유(rawdirty), 고친 이름 기억(aliases), 인터넷 쇼핑 분류
+            d.execSQL("ALTER TABLE entries ADD COLUMN rawdirty INTEGER NOT NULL DEFAULT 0");
+            d.execSQL(ALIAS_SQL);
+            // 이 폰이 받은 알림 원본을 모두 시트로 올려 상대 폰에서도 보이게 한다
+            d.execSQL("UPDATE entries SET rawdirty=1 WHERE raw<>'' AND source<>'공유'");
+            long now = System.currentTimeMillis();
+            // 지금까지 사용자가 이름을 고쳐 둔 자동 기록을 기억해 둔다 (다음 달 같은 결제에 같은 이름·분류)
+            java.util.Set<Long> renamed = new java.util.HashSet<>();
+            List<Object[]> al = new ArrayList<>();
+            try (Cursor c = d.rawQuery("SELECT id, raw, memo, category FROM entries WHERE deleted=0 AND auto=1 AND kind='out' AND raw<>'' ORDER BY id", null)) {
+                while (c.moveToNext()) {
+                    Parser.Result r = Parser.parseRaw(c.getString(1));
+                    String memo = c.getString(2) == null ? "" : c.getString(2);
+                    if (r == null || !r.kind.equals("out") || memo.isEmpty() || memo.equals(r.merchant)) continue;
+                    renamed.add(c.getLong(0));
+                    al.add(new Object[]{r.merchant, r.amount, memo, c.getString(3) == null ? "" : c.getString(3)});
+                }
+            }
+            for (Object[] a : al) d.execSQL("INSERT OR REPLACE INTO aliases(merchant, amount, memo, category) VALUES (?,?,?,?)", a);
+            // 이미 적힌 내역도 아내 국민카드·네이버쇼핑은 '인터넷 쇼핑'으로 (사용자가 이름을 고쳐 둔 내역은 그대로)
+            List<Long> ids = new ArrayList<>();
+            try (Cursor c = d.rawQuery("SELECT id, who, method, memo, category FROM entries WHERE deleted=0 AND kind='out'", null)) {
+                while (c.moveToNext()) {
+                    if (renamed.contains(c.getLong(0)) || !forced(c.getString(1), c.getString(2), c.getString(3))) continue;
+                    if (!SHOP_KEY.equals(catKey(c.getString(4)))) ids.add(c.getLong(0));
+                }
+            }
+            if (!ids.isEmpty()) {
+                String shop = shopCategory(d);
+                for (Long id : ids) d.execSQL("UPDATE entries SET category=?, updated=?, dirty=1 WHERE id=?", new Object[]{shop, now, id});
+            }
+        }
+    }
+
+    // ───────────── 정해 둔 분류 · 고친 이름 기억 (v2.5) ─────────────
+    private static final String ALIAS_SQL = "CREATE TABLE IF NOT EXISTS aliases (merchant TEXT NOT NULL, amount INTEGER NOT NULL,"
+            + " memo TEXT NOT NULL, category TEXT NOT NULL DEFAULT '', PRIMARY KEY(merchant, amount))";
+    private static final String SHOP_NAME = "인터넷 쇼핑", SHOP_KEY = "인터넷쇼핑";
+
+    private static String catKey(String name) {
+        return name == null ? "" : name.replaceAll("\\s", "");
+    }
+
+    /** 아내가 국민카드로 결제했거나 구매처가 네이버쇼핑이면 분류는 언제나 '인터넷 쇼핑' (2026-12-11 사용자 지정) */
+    static boolean forced(String who, String method, String memo) {
+        return Parser.isWifeKbCard(who, method) || Parser.isNaverShopping(memo);
+    }
+
+    /** '인터넷 쇼핑' 분류의 이름. 목록에 띄어쓰기만 다른 이름('인터넷쇼핑')이 있으면 그것을 쓰고, 없으면 목록에 넣는다 */
+    private static String shopCategory(SQLiteDatabase d) {
+        try (Cursor c = d.rawQuery("SELECT name FROM categories WHERE kind='out' ORDER BY sort, id", null)) {
+            while (c.moveToNext()) if (SHOP_KEY.equals(catKey(c.getString(0)))) return c.getString(0);
+        }
+        d.execSQL("INSERT OR IGNORE INTO categories(kind,name,sort) VALUES ('out',?,(SELECT COALESCE(MAX(sort),0)+1 FROM categories WHERE kind='out'))",
+                new Object[]{SHOP_NAME});
+        // 분류 목록이 바뀌었으니 상대 폰에도 전한다
+        d.execSQL("INSERT OR REPLACE INTO settings(key,value) VALUES ('cat_updated',?)", new Object[]{String.valueOf(System.currentTimeMillis())});
+        d.execSQL("INSERT OR REPLACE INTO settings(key,value) VALUES ('cat_dirty','1')");
+        return SHOP_NAME;
+    }
+
+    /** 기억해 둔 이름: 알림의 사용처·금액이 같은 결제를 사용자가 전에 고쳐 둔 {이름, 분류}. 없으면 null */
+    private static String[] alias(SQLiteDatabase d, String merchant, long amount) {
+        try (Cursor c = d.rawQuery("SELECT memo, category FROM aliases WHERE merchant=? AND amount=?", new String[]{merchant, String.valueOf(amount)})) {
+            return c.moveToFirst() ? new String[]{c.getString(0), c.getString(1)} : null;
+        }
+    }
+
+    /**
+     * 자동 기록의 이름을 사용자가 고쳤으면 (알림의 사용처·금액 → 고친 이름·분류)를 기억한다. 매달 같은 금액으로 나가는 결제(정수기 등)가
+     * 다음에도 같은 이름·분류로 적히게 하려는 것. 알림의 이름으로 되돌리면 기억을 지운다. 알림이 여럿 합쳐진 내역은 다루지 않는다.
+     */
+    private static void learnAlias(SQLiteDatabase d, String where, String arg) {
+        String raw, memo, cat;
+        try (Cursor c = d.rawQuery("SELECT raw, memo, category FROM entries WHERE deleted=0 AND auto=1 AND kind='out' AND raw<>'' AND " + where, new String[]{arg})) {
+            if (!c.moveToFirst()) return;
+            raw = c.getString(0);
+            memo = c.getString(1) == null ? "" : c.getString(1);
+            cat = c.getString(2) == null ? "" : c.getString(2);
+        }
+        Parser.Result r = Parser.parseRaw(raw);
+        if (r == null || !r.kind.equals("out") || memo.isEmpty()) return;
+        if (memo.equals(r.merchant))
+            d.execSQL("DELETE FROM aliases WHERE merchant=? AND amount=?", new Object[]{r.merchant, r.amount});
+        else
+            d.execSQL("INSERT OR REPLACE INTO aliases(merchant, amount, memo, category) VALUES (?,?,?,?)", new Object[]{r.merchant, r.amount, memo, cat});
     }
 
     // ───────────── 도우미 ─────────────
@@ -140,6 +228,7 @@ public class Db extends SQLiteOpenHelper {
                 // 시트가 바뀌면 처음부터 다시 맞춘다: 내 내역 전부 올리고, 시트 내역 전부 받는다
                 put("sync_rev", "0");
                 getWritableDatabase().execSQL("UPDATE entries SET dirty=1");
+                getWritableDatabase().execSQL("UPDATE entries SET rawdirty=1 WHERE raw<>'' AND source<>'공유'");
                 if (!setting("cat_updated", "0").equals("0")) put("cat_dirty", "1");
             }
         } else if (key.equals("sync_key")) {
@@ -282,8 +371,16 @@ public class Db extends SQLiteOpenHelper {
             id = d.insertOrThrow("entries", null, v);
         }
         // 사용처 → 분류를 기억해 다음 자동 기록에 쓴다
-        if (kind.equals("out") && !memo.isEmpty() && !cat.isEmpty() && !cat.equals("미분류"))
+        // (아내 국민카드라서 '인터넷 쇼핑'이 된 내역은 그 가게의 분류로 기억하지 않는다 — 남편이 같은 가게에서 쓰면 다른 분류일 수 있다)
+        String who = "";
+        try (Cursor c = d.rawQuery("SELECT who FROM entries WHERE id=?", new String[]{String.valueOf(id)})) {
+            if (c.moveToFirst() && c.getString(0) != null) who = c.getString(0);
+        }
+        boolean byCard = kind.equals("out") && Parser.isWifeKbCard(who, v.getAsString("method")) && SHOP_KEY.equals(catKey(cat));
+        if (kind.equals("out") && !memo.isEmpty() && !cat.isEmpty() && !cat.equals("미분류") && !byCard)
             d.execSQL("INSERT OR REPLACE INTO rules(merchant, category) VALUES (?,?)", new Object[]{memo, cat});
+        // v2.5: 자동 기록의 이름을 고쳤으면 다음 같은 결제에도 그 이름·분류로 적는다
+        learnAlias(d, "id=?", String.valueOf(id));
         return id;
     }
 
@@ -318,6 +415,9 @@ public class Db extends SQLiteOpenHelper {
         put("cat_updated", String.valueOf(System.currentTimeMillis()));
         put("cat_dirty", "1");
     }
+
+    /** 받은 알림 원본 공유용 줄의 고유번호 머리 (v2.5): 'raw-' + 내역의 고유번호. 분류 목록 줄과 같은 방식 */
+    static final String RAW_UID = "raw-";
 
     /** 분류 목록 공유용 줄의 고유번호. 시트에는 '삭제' 표시가 된 한 줄로 올라가 옛 버전 앱·내역 목록에는 보이지 않는다 */
     static final String CAT_UID = "cfg-categories";
@@ -378,6 +478,7 @@ public class Db extends SQLiteOpenHelper {
     public String learnedCategory(String merchant) {
         merchant = merchant == null ? "" : merchant.trim();
         if (merchant.isEmpty()) return "";
+        if (Parser.isNaverShopping(merchant)) return shopCategory(getWritableDatabase());      // v2.5
         String best = "";
         int bestScore = 0, bestLen = 0;
         try (Cursor c = getReadableDatabase().rawQuery("SELECT merchant, category FROM rules", null)) {
@@ -420,6 +521,9 @@ public class Db extends SQLiteOpenHelper {
             result = "건너뜀: " + r.reason;
         } else {
             String raw = "[" + label + "] " + title + "\n" + text;
+            // v2.5: 사용자가 전에 이름을 고쳐 둔 결제(알림의 사용처·금액이 같음)면 그 이름·분류로 적는다
+            String[] al = r.kind.equals("out") ? alias(d, r.merchant, r.amount) : null;
+            if (al != null) r.merchant = al[0];
             long dupId = 0;
             String dupMemo = "";
             // 같은 결제를 다른 앱이 또 알린 것인지 찾는다: 구분·금액이 같고 앞뒤 1시간 안의 자동 기록 (v1.7, 간격은 v1.8에서 1시간)
@@ -451,15 +555,16 @@ public class Db extends SQLiteOpenHelper {
                         if ("미분류".equals(c2)) c2 = categoryFor(merged);
                         if (!"미분류".equals(c2) || cat.isEmpty()) cat = c2;
                     }
-                    d.execSQL("UPDATE entries SET memo=?, category=?, method=?, raw=raw||?, updated=?, dirty=1 WHERE id=?",
+                    if (r.kind.equals("out") && al == null && forced(setting("who", ""), method, merged)) cat = shopCategory(d);     // v2.5
+                    d.execSQL("UPDATE entries SET memo=?, category=?, method=?, raw=raw||?, updated=?, dirty=1, rawdirty=1 WHERE id=?",
                             new Object[]{merged, cat, method, "\n\n" + raw, ts, dupId});
                 } else {
-                    d.execSQL("UPDATE entries SET raw=raw||? WHERE id=?", new Object[]{"\n\n" + raw, dupId});
+                    d.execSQL("UPDATE entries SET raw=raw||?, rawdirty=1 WHERE id=?", new Object[]{"\n\n" + raw, dupId});
                 }
                 result = "중복(적지 않음, 먼저 적은 건에 합침): " + merged + " " + r.amount + "원";
             } else {
                 // v2.3: 조금 전에 온 품목 알림(금액 없음)이 기다리고 있으면 이 내역에 품목으로 붙인다
-                if (r.kind.equals("out")) {
+                if (r.kind.equals("out") && al == null) {
                     try {
                         String ps = setting("pending_item", "");
                         if (!ps.isEmpty()) {
@@ -483,8 +588,14 @@ public class Db extends SQLiteOpenHelper {
                 v.put("kind", r.kind);
                 String cat0 = "기타수입";
                 if (r.kind.equals("out")) {
-                    cat0 = categoryFor(Parser.mainMerchant(r.merchant));
-                    if ("미분류".equals(cat0)) cat0 = categoryFor(r.merchant);
+                    if (al != null && !al[1].isEmpty()) {
+                        cat0 = al[1];                                   // 사용자가 고쳐 둔 분류
+                    } else if (forced(setting("who", ""), r.method, r.merchant)) {
+                        cat0 = shopCategory(d);                         // 아내 국민카드 · 네이버쇼핑 → 인터넷 쇼핑
+                    } else {
+                        cat0 = categoryFor(Parser.mainMerchant(r.merchant));
+                        if ("미분류".equals(cat0)) cat0 = categoryFor(r.merchant);
+                    }
                 } else if (r.merchant.contains("취소")) {
                     cat0 = "결제취소";
                 }
@@ -496,6 +607,7 @@ public class Db extends SQLiteOpenHelper {
                 v.put("source", label);
                 v.put("raw", raw);
                 v.put("auto", 1);
+                v.put("rawdirty", 1);
                 v.put("created", ts);
                 v.put("updated", ts);
                 v.put("uid", newUid());
@@ -530,8 +642,8 @@ public class Db extends SQLiteOpenHelper {
         String raw = "[" + label + "] " + title + "\n" + text;
         String tag = "[" + label + "] ";
         long id = 0;
-        String memo = "", cat = "";
-        try (Cursor c = d.rawQuery("SELECT id, memo, raw, category, created FROM entries WHERE deleted=0 AND auto=1 AND kind='out'"
+        String memo = "", cat = "", method = "";
+        try (Cursor c = d.rawQuery("SELECT id, memo, raw, category, created, method FROM entries WHERE deleted=0 AND auto=1 AND kind='out'"
                         + " AND created BETWEEN ? AND ? ORDER BY ABS(created - ?)",
                 new String[]{String.valueOf(ts - ITEM_WINDOW), String.valueOf(ts + ITEM_WINDOW), String.valueOf(ts)})) {
             while (c.moveToNext()) {
@@ -540,6 +652,7 @@ public class Db extends SQLiteOpenHelper {
                 id = c.getLong(0);
                 memo = c.getString(1);
                 cat = c.getString(3) == null ? "" : c.getString(3);
+                method = c.getString(5) == null ? "" : c.getString(5);
                 break;
             }
         }
@@ -549,7 +662,8 @@ public class Db extends SQLiteOpenHelper {
             String c2 = categoryFor(Parser.mainMerchant(merged));
             if ("미분류".equals(c2)) c2 = categoryFor(merged);
             if (!"미분류".equals(c2) || cat.isEmpty()) cat = c2;
-            d.execSQL("UPDATE entries SET memo=?, category=?, raw=raw||?, updated=?, dirty=1 WHERE id=?",
+            if (forced(setting("who", ""), method, merged)) cat = shopCategory(d);      // v2.5
+            d.execSQL("UPDATE entries SET memo=?, category=?, raw=raw||?, updated=?, dirty=1, rawdirty=1 WHERE id=?",
                     new Object[]{merged, cat, "\n\n" + raw, ts, id});
             result = "중복(품목 합침): " + merged;
         } else {
@@ -589,6 +703,31 @@ public class Db extends SQLiteOpenHelper {
             }
         }
         if ("1".equals(setting("cat_dirty", "0"))) out.put(categoryRow());
+        // v2.5: 받은 알림 원본도 올린다 (상대 폰에서도 내역을 누르면 보이도록). 분류 목록 줄처럼 '삭제' 표시가 된 줄이라
+        // 시트 스크립트는 그대로 쓰고, 옛 버전 앱은 건너뛴다. 한 번에 올리는 줄은 모두 합쳐 300줄까지
+        int room = 300 - out.length();
+        if (room > 0) {
+            long now = System.currentTimeMillis();
+            try (Cursor c = getReadableDatabase().rawQuery(
+                    "SELECT uid, raw FROM entries WHERE rawdirty=1 AND raw<>'' AND uid<>'' ORDER BY id LIMIT " + room, null)) {
+                while (c.moveToNext()) {
+                    JSONObject o = new JSONObject();
+                    o.put("uid", RAW_UID + c.getString(0));
+                    o.put("date", "2000-01-01");
+                    o.put("time", "");
+                    o.put("kind", "out");
+                    o.put("category", "(받은 알림)");
+                    o.put("method", "");
+                    o.put("memo", c.getString(1));
+                    o.put("who", setting("who", ""));
+                    o.put("amount", 0);
+                    o.put("updated", now);
+                    o.put("deleted", 1);
+                    o.put("rawlen", c.getString(1).length());
+                    out.put(o);
+                }
+            }
+        }
         return out;
     }
 
@@ -604,6 +743,11 @@ public class Db extends SQLiteOpenHelper {
                         d.execSQL("INSERT OR REPLACE INTO settings(key,value) VALUES ('cat_dirty','0')");
                     continue;
                 }
+                if (r.getString("uid").startsWith(RAW_UID)) {      // 올리는 사이에 알림이 더 붙은 내역은 남겨 둔다
+                    d.execSQL("UPDATE entries SET rawdirty=0 WHERE uid=? AND length(raw)=?",
+                            new Object[]{r.getString("uid").substring(RAW_UID.length()), r.optInt("rawlen", -1)});
+                    continue;
+                }
                 d.execSQL("UPDATE entries SET dirty=0 WHERE uid=? AND updated=?", new Object[]{r.getString("uid"), r.getLong("updated")});
             }
             d.setTransactionSuccessful();
@@ -617,12 +761,17 @@ public class Db extends SQLiteOpenHelper {
         SQLiteDatabase d = getWritableDatabase();
         int changed = 0;
         long now = System.currentTimeMillis();
+        List<JSONObject> raws = new ArrayList<>();
         d.beginTransaction();
         try {
             for (int i = 0; i < rows.length(); i++) {
                 JSONObject r = rows.getJSONObject(i);
                 String uid = r.optString("uid");
                 if (uid.isEmpty()) continue;
+                if (uid.startsWith(RAW_UID)) {      // 받은 알림 원본은 내역을 다 반영한 뒤에 붙인다
+                    raws.add(r);
+                    continue;
+                }
                 if (uid.equals(CAT_UID)) {
                     if (applyCategories(d, r)) changed++;
                     continue;
@@ -664,6 +813,7 @@ public class Db extends SQLiteOpenHelper {
                 v.put("dirty", 0);
                 if (localUpdated >= 0) {
                     d.update("entries", v, "uid=?", new String[]{uid});
+                    learnAlias(d, "uid=?", uid);        // 상대 폰에서 이름을 고친 내 자동 기록도 기억한다 (v2.5)
                 } else {
                     v.put("uid", uid);
                     v.put("source", "공유");
@@ -672,6 +822,13 @@ public class Db extends SQLiteOpenHelper {
                 }
                 if (deleted == 0) ensureCategory(d, kind, v.getAsString("category"));
                 changed++;
+            }
+            // 다른 폰이 받은 알림 원본 (이 폰이 직접 받은 알림은 건드리지 않는다)
+            for (JSONObject r : raws) {
+                String text = r.optString("memo");
+                if (text.isEmpty()) continue;
+                d.execSQL("UPDATE entries SET raw=? WHERE uid=? AND rawdirty=0 AND (source='공유' OR raw='') AND raw<>?",
+                        new Object[]{text, r.optString("uid").substring(RAW_UID.length()), text});
             }
             d.setTransactionSuccessful();
         } finally {

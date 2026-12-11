@@ -249,6 +249,30 @@ public final class Parser {
         return "";
     }
 
+    // ───────────── 정해 둔 분류 (v2.5) ─────────────
+    private static final Pattern NAVER_SHOP = Pattern.compile("(네이버|NAVER)\\s*(쇼핑|SHOPPING)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern KB_CARD = Pattern.compile("국민\\s*카드|KB\\s*카드|케이비\\s*카드", Pattern.CASE_INSENSITIVE);
+
+    /** 구매처가 네이버쇼핑인지 (v2.5: 분류는 언제나 '인터넷 쇼핑') */
+    public static boolean isNaverShopping(String merchant) {
+        return NAVER_SHOP.matcher(nz(merchant)).find();
+    }
+
+    /** 아내가 국민카드로 결제한 것인지 (v2.5: 분류는 언제나 '인터넷 쇼핑'). 사용자 이름에 '아내'가 들어 있어야 한다 */
+    public static boolean isWifeKbCard(String who, String method) {
+        return nz(who).contains("아내") && KB_CARD.matcher(nz(method)).find();
+    }
+
+    /** 받은 알림 원본(알림 하나짜리)을 다시 해석한다. 여러 알림이 합쳐졌거나 해석할 수 없으면 null */
+    public static Result parseRaw(String raw) {
+        String[] segs = nz(raw).split("\\n\\n(?=\\[)");
+        if (segs.length != 1) return null;
+        Matcher m = Pattern.compile("(?s)^\\[([^\\]]*)\\] ([^\\n]*)\\n?(.*)$").matcher(segs[0]);
+        if (!m.matches()) return null;
+        Result r = parse(m.group(1), m.group(2), m.group(3));
+        return r.ok ? r : null;
+    }
+
     public static boolean isCard(String method) {
         return nz(method).contains("카드");
     }
