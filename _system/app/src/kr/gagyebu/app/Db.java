@@ -40,7 +40,7 @@ public class Db extends SQLiteOpenHelper {
     }
 
     private Db(Context c) {
-        super(c, "ledger.db", null, 4);
+        super(c, "ledger.db", null, 5);
     }
 
     @Override
@@ -53,6 +53,7 @@ public class Db extends SQLiteOpenHelper {
                 + " uid TEXT NOT NULL DEFAULT '', dirty INTEGER NOT NULL DEFAULT 1, deleted INTEGER NOT NULL DEFAULT 0,"
                 + " rawdirty INTEGER NOT NULL DEFAULT 0)");
         d.execSQL(ALIAS_SQL);
+        d.execSQL(METHOD_SQL);
         d.execSQL("CREATE INDEX idx_entries_date ON entries(date)");
         d.execSQL("CREATE INDEX idx_entries_uid ON entries(uid)");
         d.execSQL("CREATE TABLE categories (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, name TEXT NOT NULL,"
@@ -117,6 +118,53 @@ public class Db extends SQLiteOpenHelper {
                 for (Long id : ids) d.execSQL("UPDATE entries SET category=?, updated=?, dirty=1 WHERE id=?", new Object[]{shop, now, id});
             }
         }
+        if (from < 5) {     // v2.6: 고친 결제수단 기억(methodmap). 지금까지 카드사·은행 이름으로 고쳐 둔 자동 기록도 기억한다
+            d.execSQL(METHOD_SQL);
+            List<Object[]> mm = new ArrayList<>();
+            try (Cursor c = d.rawQuery("SELECT raw, method FROM entries WHERE deleted=0 AND auto=1 AND raw<>'' ORDER BY id", null)) {
+                while (c.moveToNext()) {
+                    String method = c.getString(1) == null ? "" : c.getString(1);
+                    // 뭉뚱그린 이름('카드' 등)은 옛 버전이 적은 것일 수 있어 건너뛴다. 앞으로 고치는 것은 그대로 기억한다
+                    if (method.isEmpty() || java.util.Arrays.asList(METHODS).contains(method)) continue;
+                    Parser.Result r = Parser.parseRaw(c.getString(0));
+                    String key = Parser.rawKey(c.getString(0));
+                    if (r == null || key == null || method.equals(r.method)) continue;
+                    mm.add(new Object[]{key, r.method, method});
+                }
+            }
+            for (Object[] m : mm) d.execSQL("INSERT OR REPLACE INTO methodmap(src, parsed, method) VALUES (?,?,?)", m);
+        }
+    }
+
+    // ───────────── 고친 결제수단 기억 (v2.6) ─────────────
+    private static final String METHOD_SQL = "CREATE TABLE IF NOT EXISTS methodmap (src TEXT NOT NULL, parsed TEXT NOT NULL,"
+            + " method TEXT NOT NULL, PRIMARY KEY(src, parsed))";
+
+    /** 같은 출처·같은 해석의 알림에 사용자가 전에 정해 둔 결제수단. 없으면 null */
+    private static String mappedMethod(SQLiteDatabase d, String src, String parsed) {
+        try (Cursor c = d.rawQuery("SELECT method FROM methodmap WHERE src=? AND parsed=?", new String[]{src, parsed})) {
+            return c.moveToFirst() ? c.getString(0) : null;
+        }
+    }
+
+    /**
+     * 자동 기록의 결제수단을 사용자가 고쳤으면 (알림 출처 + 앱이 읽은 결제수단 → 고친 결제수단)을 기억해, 같은 알림은 다음부터 그 카드로 적는다.
+     * 앱이 읽은 결제수단으로 되돌리면 기억을 지운다. 알림이 여럿 합쳐진 내역은 다루지 않는다.
+     */
+    private static void learnMethod(SQLiteDatabase d, String where, String arg) {
+        String raw, method;
+        try (Cursor c = d.rawQuery("SELECT raw, method FROM entries WHERE deleted=0 AND auto=1 AND raw<>'' AND " + where, new String[]{arg})) {
+            if (!c.moveToFirst()) return;
+            raw = c.getString(0);
+            method = c.getString(1) == null ? "" : c.getString(1);
+        }
+        Parser.Result r = Parser.parseRaw(raw);
+        String key = Parser.rawKey(raw);
+        if (r == null || key == null || method.isEmpty()) return;
+        if (method.equals(r.method))
+            d.execSQL("DELETE FROM methodmap WHERE src=? AND parsed=?", new Object[]{key, r.method});
+        else
+            d.execSQL("INSERT OR REPLACE INTO methodmap(src, parsed, method) VALUES (?,?,?)", new Object[]{key, r.method, method});
     }
 
     // ───────────── 정해 둔 분류 · 고친 이름 기억 (v2.5) ─────────────
@@ -381,6 +429,7 @@ public class Db extends SQLiteOpenHelper {
             d.execSQL("INSERT OR REPLACE INTO rules(merchant, category) VALUES (?,?)", new Object[]{memo, cat});
         // v2.5: 자동 기록의 이름을 고쳤으면 다음 같은 결제에도 그 이름·분류로 적는다
         learnAlias(d, "id=?", String.valueOf(id));
+        learnMethod(d, "id=?", String.valueOf(id));     // v2.6: 결제수단을 고쳤으면 같은 알림은 다음부터 그 카드로
         return id;
     }
 
@@ -521,6 +570,9 @@ public class Db extends SQLiteOpenHelper {
             result = "건너뜀: " + r.reason;
         } else {
             String raw = "[" + label + "] " + title + "\n" + text;
+            // v2.6: 같은 출처의 알림에 사용자가 결제수단(카드)을 정해 두었으면 그것으로 적는다
+            String mm = mappedMethod(d, Parser.sourceKey(label, title), r.method);
+            if (mm != null) r.method = mm;
             // v2.5: 사용자가 전에 이름을 고쳐 둔 결제(알림의 사용처·금액이 같음)면 그 이름·분류로 적는다
             String[] al = r.kind.equals("out") ? alias(d, r.merchant, r.amount) : null;
             if (al != null) r.merchant = al[0];
@@ -814,6 +866,7 @@ public class Db extends SQLiteOpenHelper {
                 if (localUpdated >= 0) {
                     d.update("entries", v, "uid=?", new String[]{uid});
                     learnAlias(d, "uid=?", uid);        // 상대 폰에서 이름을 고친 내 자동 기록도 기억한다 (v2.5)
+                    if (deleted == 0) learnMethod(d, "uid=?", uid);
                 } else {
                     v.put("uid", uid);
                     v.put("source", "공유");

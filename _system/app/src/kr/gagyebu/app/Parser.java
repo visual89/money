@@ -273,6 +273,23 @@ public final class Parser {
         return r.ok ? r : null;
     }
 
+    /**
+     * 알림의 출처 열쇠 (v2.6): 보낸 앱 이름 + 제목(금액·날짜·시각은 #로). 같은 곳에서 같은 꼴로 오는 알림을 알아보는 데 쓴다.
+     * 예) '[카카오톡] NH농협카드' → '카카오톡|NH농협카드'
+     */
+    public static String sourceKey(String label, String title) {
+        String t = nz(title).replaceAll("[\\d,]+\\s*원", "#원").replaceAll("\\d{1,2}[:/.]\\d{1,2}", "#").replaceAll("\\s+", " ").trim();
+        return nz(label).trim() + "|" + t;
+    }
+
+    /** 받은 알림 원본(알림 하나짜리)의 출처 열쇠. 여러 알림이 합쳐졌으면 null */
+    public static String rawKey(String raw) {
+        String[] segs = nz(raw).split("\\n\\n(?=\\[)");
+        if (segs.length != 1) return null;
+        Matcher m = Pattern.compile("(?s)^\\[([^\\]]*)\\] ([^\\n]*)\\n?(.*)$").matcher(segs[0]);
+        return m.matches() ? sourceKey(m.group(1), m.group(2)) : null;
+    }
+
     public static boolean isCard(String method) {
         return nz(method).contains("카드");
     }
